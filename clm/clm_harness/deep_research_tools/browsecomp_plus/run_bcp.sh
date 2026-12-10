@@ -18,8 +18,13 @@
 #   API_BASE        OpenAI-compatible base URL of the served model, ending in /v1 (required)
 #   MODEL           litellm model name [openai/qwen36-27b]
 #   TOKENIZER       tokenizer of the served model, counts the context budget [Qwen/Qwen3.6-27B]
+#   CHAT_TEMPLATE   optional .jinja chat template matching server --chat-template [empty: model default]
+#   PRESERVE_THINKING keep prior <think> across user nudges: 1 or 0 [1]
 #   DATA_DIR        directory written by prepare_data.py [./bcp_data]
+#   CORPUS_DIR      override corpus parquet directory [empty: $DATA_DIR/corpus]
+#   INDEX_GLOB      override FAISS index pickle glob [empty: $DATA_DIR/indexes/qwen3-embedding-8b/*.pkl]
 #   QUESTIONS       question file [$DATA_DIR/questions.json]
+#   PREVIEW_TOKENIZER tokenizer for search preview/doc caps [empty: Qwen/Qwen3-0.6B]
 #   QID_FILE        file of question ids to run, whitespace separated [all questions]
 #   OUT             output directory [./runs/bcp_clm]
 #   NUM_SHARDS      number of shards the questions are split into [8]
@@ -30,16 +35,23 @@
 #   SEARCH_PYTHON   Python with the search server's requirements [$PYTHON]
 #   EMBED_MODEL     query encoder of the search service [Qwen/Qwen3-Embedding-8B]
 #   SEARCH_TIMEOUT  seconds to wait for the search service [1800]
+#   APPTAINER_IMAGE read-only .sif image for per-question --containall sandbox [empty: unsandboxed]
+#   APPTAINER_BIN   path to apptainer/singularity binary [auto-detect]
 set -uo pipefail
 
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then sed -n '8,32p' "$0"; exit 0; fi
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then sed -n '8,39p' "$0"; exit 0; fi
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 : "${API_BASE:?set API_BASE to the model server, e.g. http://127.0.0.1:30000/v1}"
 MODEL=${MODEL:-openai/qwen36-27b}
 TOKENIZER=${TOKENIZER:-Qwen/Qwen3.6-27B}
+CHAT_TEMPLATE=${CHAT_TEMPLATE:-}
+PRESERVE_THINKING=${PRESERVE_THINKING:-1}
 DATA_DIR=${DATA_DIR:-$PWD/bcp_data}
+CORPUS_DIR=${CORPUS_DIR:-}
+INDEX_GLOB=${INDEX_GLOB:-}
 QUESTIONS=${QUESTIONS:-$DATA_DIR/questions.json}
+PREVIEW_TOKENIZER=${PREVIEW_TOKENIZER:-}
 QID_FILE=${QID_FILE:-}
 OUT=${OUT:-$PWD/runs/bcp_clm}
 NUM_SHARDS=${NUM_SHARDS:-8}
@@ -50,10 +62,28 @@ BCP_SEARCH_URL=${BCP_SEARCH_URL:-}
 SEARCH_PYTHON=${SEARCH_PYTHON:-$PYTHON}
 EMBED_MODEL=${EMBED_MODEL:-Qwen/Qwen3-Embedding-8B}
 SEARCH_TIMEOUT=${SEARCH_TIMEOUT:-1800}
+APPTAINER_IMAGE=${APPTAINER_IMAGE:-}
+APPTAINER_BIN=${APPTAINER_BIN:-}
 
 log() { echo "[$(date -u +%FT%TZ)] $*"; }
 [[ -f "$QUESTIONS" ]] || { log "FATAL: no question file $QUESTIONS (run prepare_data.py)"; exit 2; }
 (( FIRST_SHARD + PROCS <= NUM_SHARDS )) || { log "FATAL: shards $FIRST_SHARD..$((FIRST_SHARD+PROCS-1)) exceed NUM_SHARDS=$NUM_SHARDS"; exit 2; }
+SANDBOX_ARGS=()
+if [[ -n "$APPTAINER_IMAGE" ]]; then
+  [[ -e "$APPTAINER_IMAGE" ]] || { log "FATAL: APPTAINER_IMAGE not found: $APPTAINER_IMAGE"; exit 2; }
+  if [[ -n "$APPTAINER_BIN" ]]; then
+    RT=$(command -v "$APPTAINER_BIN" || echo "$APPTAINER_BIN")
+  else
+    RT=$(command -v apptainer || command -v singularity || true)
+  fi
+  [[ -n "$RT" && -x "$RT" ]] || { log "FATAL: apptainer/singularity not found (set APPTAINER_BIN or load module)"; exit 2; }
+  env -u APPTAINER_BIND -u APPTAINER_BINDPATH -u APPTAINER_MOUNT -u APPTAINER_HOME \
+      -u SINGULARITY_BIND -u SINGULARITY_BINDPATH -u SINGULARITY_MOUNT -u SINGULARITY_HOME \
+      "$RT" --silent exec --containall "$APPTAINER_IMAGE" bash -c 'python3 -c "import urllib.request"' \
+    || { log "FATAL: Apptainer preflight failed for $APPTAINER_IMAGE (needs bash + python3)"; exit 2; }
+  log "sandbox: apptainer ($RT, image=$APPTAINER_IMAGE)"
+  SANDBOX_ARGS=(--apptainer-image "$APPTAINER_IMAGE" --apptainer-bin "$RT")
+fi
 mkdir -p "$OUT/logs"
 export OPENAI_API_KEY=${OPENAI_API_KEY:-none}
 export LITELLM_LOCAL_MODEL_COST_MAP=True TOKENIZERS_PARALLELISM=false
@@ -82,8 +112,11 @@ done
 if [[ -z "$BCP_SEARCH_URL" ]]; then
   SEARCH_LOG="$OUT/logs/search_server-shard$FIRST_SHARD.log"   # one per invocation sharing OUT
   URL_FILE="$OUT/logs/search-shard$FIRST_SHARD.url"; rm -f "$URL_FILE"
+  SEARCH_EXTRA_ARGS=()
+  [[ -n "$CORPUS_DIR" ]] && SEARCH_EXTRA_ARGS+=(--corpus-dir "$CORPUS_DIR")
+  [[ -n "$INDEX_GLOB" ]] && SEARCH_EXTRA_ARGS+=(--index-glob "$INDEX_GLOB")
   OMP_NUM_THREADS=${OMP_NUM_THREADS:-4} "$SEARCH_PYTHON" "$HERE/../search_server.py" --data-dir "$DATA_DIR" \
-    --embed-model "$EMBED_MODEL" --host 127.0.0.1 --port 0 --url-file "$URL_FILE" \
+    "${SEARCH_EXTRA_ARGS[@]}" --embed-model "$EMBED_MODEL" --host 127.0.0.1 --port 0 --url-file "$URL_FILE" \
     > "$SEARCH_LOG" 2>&1 &
   SEARCH_PID=$!
   log "search server pid $SEARCH_PID, log $SEARCH_LOG"
@@ -102,10 +135,17 @@ log "search service $BCP_SEARCH_URL"
 
 # 3. Runners: shards FIRST_SHARD .. FIRST_SHARD+PROCS-1 of NUM_SHARDS.
 QID_ARGS=(); [[ -n "$QID_FILE" ]] && QID_ARGS=(--qid-file "$QID_FILE")
+TPL_ARGS=(); [[ -n "$CHAT_TEMPLATE" ]] && TPL_ARGS=(--budget-chat-template "$CHAT_TEMPLATE")
+PREV_ARGS=(); [[ -n "$PREVIEW_TOKENIZER" ]] && PREV_ARGS=(--preview-tokenizer "$PREVIEW_TOKENIZER")
+case "${PRESERVE_THINKING,,}" in
+  0|false|no|off) PRESERVE_ARGS=(--no-preserve-thinking) ;;
+  1|true|yes|on)  PRESERVE_ARGS=(--preserve-thinking) ;;
+  *) log "FATAL: PRESERVE_THINKING must be 1/0/true/false, got $PRESERVE_THINKING"; exit 2 ;;
+esac
 for (( s = FIRST_SHARD; s < FIRST_SHARD + PROCS; s++ )); do
   OMP_NUM_THREADS=1 "$PYTHON" "$HERE/run_bcp_clm.py" --endpoint "$API_BASE" --model "$MODEL" \
     --search-url "$BCP_SEARCH_URL" --questions "$QUESTIONS" "${QID_ARGS[@]}" --out "$OUT" \
-    --budget-tokenizer "$TOKENIZER" --shard "$s" --num-shards "$NUM_SHARDS" \
+    --budget-tokenizer "$TOKENIZER" "${TPL_ARGS[@]}" "${PRESERVE_ARGS[@]}" "${PREV_ARGS[@]}" "${SANDBOX_ARGS[@]}" --shard "$s" --num-shards "$NUM_SHARDS" \
     > "$OUT/logs/runner-shard$s.log" 2>&1 &
   RUNNER_PIDS+=($!)
 done

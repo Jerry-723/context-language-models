@@ -82,6 +82,16 @@ ones:
 | `PYTHON`, `SEARCH_PYTHON` | `python3`, `$PYTHON` | environments of the runner and of the search service |
 | `BCP_SEARCH_URL` | empty | use a running search service instead of starting one |
 | `EMBED_MODEL` | `Qwen/Qwen3-Embedding-8B` | query encoder (Hugging Face id or local directory) |
+| `APPTAINER_IMAGE` | empty | read-only `.sif` image; isolates every question with `apptainer exec --containall` (only `q<qid>`, shard `.ctx-*`, and read-only `acm/bin` are mounted) |
+| `APPTAINER_BIN` | auto-detect | explicit path to `apptainer` or `singularity` binary |
+
+To isolate each question on a Slurm cluster without Docker, pull a minimal image once and pass `APPTAINER_IMAGE`:
+
+```bash
+apptainer pull bcp_sandbox.sif docker://python:3.12-slim
+APPTAINER_IMAGE=$PWD/bcp_sandbox.sif API_BASE=http://127.0.0.1:30000/v1 DATA_DIR=bcp_data \
+  OUT=runs/bcp_clm NUM_SHARDS=6 clm/clm_harness/deep_research_tools/browsecomp_plus/run_bcp.sh
+```
 
 To spread the run over several GPUs, start one model server and one copy of `run_bcp.sh` per GPU,
 with the same `OUT` and `NUM_SHARDS` and a different shard range on each. For example, with a

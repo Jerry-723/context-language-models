@@ -47,6 +47,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -82,6 +83,7 @@ PAPER_AGENT_KWARGS = dict(
     ctx_hint="default",
     task_template="open_problems",
     enable_thinking=True,
+    preserve_thinking=True,
     send_chat_template_kwargs=True,
     emit_ctx_trajectory=False,
 )
@@ -105,40 +107,26 @@ def relocate_mirror(root: str) -> None:
     H._SYSTEM_TEMPLATE = H._SYSTEM_TEMPLATE.replace(old, H._CTX_DIR)
 
 
-def use_budget_tokenizer(name_or_path: str) -> str:
-    """Count budget tokens with the served model's tokenizer instead of tiktoken.
-
-    ``clm_harness.utils.tokens`` encodes through a module-level encoder object
-    with ``encode(text, disallowed_special=())`` / ``decode(ids)``; this sets it
-    to the given Hugging Face tokenizer. The budget is additionally calibrated
-    against the server's reported prompt tokens (CLM_TOK_RATIO, on by default)
-    either way.
-    """
+def use_budget_tokenizer(
+    name_or_path: str,
+    *,
+    chat_template: str = "",
+    preserve_thinking: bool | None = None,
+) -> str:
+    """Count budget tokens with the served model's tokenizer + chat template."""
     from clm_harness.utils import tokens as tk
 
-    try:
-        from transformers import AutoTokenizer
-        hf = AutoTokenizer.from_pretrained(name_or_path)
-        enc = lambda t: hf.encode(t, add_special_tokens=False)  # noqa: E731
-        dec = lambda ids: hf.decode(ids, skip_special_tokens=True)  # noqa: E731
-    except ImportError:
-        from tokenizers import Tokenizer
-        p = Path(name_or_path)
-        tok = (Tokenizer.from_file(str(p / "tokenizer.json")) if p.is_dir()
-               else Tokenizer.from_pretrained(name_or_path))
-        enc = lambda t: tok.encode(t, add_special_tokens=False).ids  # noqa: E731
-        dec = lambda ids: tok.decode(ids, skip_special_tokens=True)  # noqa: E731
-
-    class _Encoder:
-        def encode(self, text, disallowed_special=()):  # noqa: ARG002
-            return enc(text)
-
-        def decode(self, ids):
-            return dec(ids)
-
-    tk._ENCODER = _Encoder()
-    tk._ENCODER_NAME = f"hf:{name_or_path}"
-    return tk._ENCODER_NAME
+    keep_thinking = (
+        bool(PAPER_AGENT_KWARGS.get("preserve_thinking", False))
+        if preserve_thinking is None
+        else bool(preserve_thinking)
+    )
+    return tk.set_hf_tokenizer(
+        name_or_path,
+        enable_thinking=bool(PAPER_AGENT_KWARGS.get("enable_thinking", True)),
+        preserve_thinking=keep_thinking,
+        chat_template=chat_template or None,
+    )
 
 
 def make_agent(*, logs_dir: Path, model: str, endpoint: str, answer_path: str, **overrides):
@@ -156,6 +144,9 @@ def episode_paths(work_root: Path, qid: str) -> tuple[Path, Path, str]:
     return ep_root, work, str(work / "answer.txt")
 
 
+CONTAINER_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
 def bash_env(ep_root: Path, work: Path, tool_url: str) -> dict[str, str]:
     return {
         "BCP_TOOL_URL": tool_url,
@@ -166,6 +157,38 @@ def bash_env(ep_root: Path, work: Path, tool_url: str) -> dict[str, str]:
     }
 
 
+def container_bash_env(ep_root: Path, work: Path, tool_url: str) -> dict[str, str]:  # noqa: ARG001
+    """Clean environment passed into ``apptainer exec --containall``.
+
+    Uses the container's standard ``PATH`` (never the host conda/venv paths)
+    prefixed with the read-only mounted ``acm/bin`` tools directory. ``HOME``
+    is set via Apptainer's ``--home`` flag (passing ``--env HOME`` emits a
+    stderr warning).
+    """
+    return {
+        "BCP_TOOL_URL": tool_url,
+        "PATH": f"{(TOOLS / 'bin').resolve()}:{CONTAINER_DEFAULT_PATH}",
+        "TMPDIR": str(work),
+        "PYTHONPATH": "",
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+    }
+
+
+def reset_ctx_root(ctx_root: Path, *, wipe_all: bool) -> None:
+    """Clear per-episode context mirror and persistent-shell state between questions."""
+    if wipe_all:
+        if ctx_root.exists():
+            shutil.rmtree(ctx_root)
+        ctx_root.mkdir(parents=True, exist_ok=True)
+        return
+    ctx_root.mkdir(parents=True, exist_ok=True)
+    for sub in (".live_ctx", ".bash_ctx_state"):
+        target = ctx_root / sub
+        if target.exists():
+            shutil.rmtree(target)
+
+
 def _read_json(p: Path):
     try:
         return json.loads(p.read_text())
@@ -173,10 +196,10 @@ def _read_json(p: Path):
         return None
 
 
-async def run_question(q: dict, *, args, service, work_root: Path) -> dict:
+async def run_question(q: dict, *, args, service, work_root: Path, ctx_root: Path) -> dict:
     from harbor.models.agent.context import AgentContext
 
-    from local_env import LocalBashEnvironment
+    from local_env import ApptainerBashEnvironment, LocalBashEnvironment
 
     qid = str(q["id"])
     t0 = time.time()
@@ -184,13 +207,29 @@ async def run_question(q: dict, *, args, service, work_root: Path) -> dict:
     ep_root, work, answer_path = episode_paths(work_root, qid)
     work.mkdir(parents=True, exist_ok=True)
     Path(answer_path).unlink(missing_ok=True)
+    reset_ctx_root(ctx_root, wipe_all=bool(args.apptainer_image and not args.ctx_root))
     logs_dir = Path(args.out) / "traj" / qid
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    env = LocalBashEnvironment(work, env=bash_env(ep_root, work, service.url),
-                               default_timeout=PAPER_AGENT_KWARGS["command_timeout"])
+    if args.apptainer_image:
+        env = ApptainerBashEnvironment(
+            work,
+            home_dir=ep_root,
+            ctx_root=ctx_root,
+            tools_bin=(TOOLS / "bin").resolve(),
+            image=args.apptainer_image,
+            env=container_bash_env(ep_root, work, service.url),
+            runtime=args.apptainer_bin,
+            default_timeout=PAPER_AGENT_KWARGS["command_timeout"],
+        )
+    else:
+        env = LocalBashEnvironment(work, env=bash_env(ep_root, work, service.url),
+                                   default_timeout=PAPER_AGENT_KWARGS["command_timeout"])
+    preserve_thinking = bool(
+        getattr(args, "preserve_thinking", PAPER_AGENT_KWARGS.get("preserve_thinking", True))
+    )
     agent = make_agent(logs_dir=logs_dir, model=args.model, endpoint=args.endpoint,
-                       answer_path=answer_path)
+                       answer_path=answer_path, preserve_thinking=preserve_thinking)
     ctx = AgentContext()
     error = None
     try:
@@ -247,8 +286,11 @@ async def run_question(q: dict, *, args, service, work_root: Path) -> dict:
         "error": error,
         "elapsed_sec": round(time.time() - t0, 1),
         "metadata": {"model": args.model, "agent": "clm_harness.clm_agent.harness:ClmAgent",
-                     "agent_kwargs": PAPER_AGENT_KWARGS,
-                     "budget_tokenizer": args.budget_tokenizer or "tiktoken"},
+                     "agent_kwargs": {**PAPER_AGENT_KWARGS,
+                                      "preserve_thinking": preserve_thinking},
+                     "budget_tokenizer": args.budget_tokenizer or "tiktoken",
+                     "sandbox": (f"apptainer:{Path(args.apptainer_image).resolve()}"
+                                 if args.apptainer_image else "local")},
     }
 
 
@@ -268,10 +310,25 @@ async def amain(args) -> None:
 
     out = Path(args.out)
     work_root = Path(args.work_root or (out / "work")).resolve()
-    ctx_root = args.ctx_root or str(work_root / f".ctx-{args.shard}-{os.getpid()}")
-    relocate_mirror(ctx_root)
+    ctx_root = Path(args.ctx_root or (work_root / f".ctx-{args.shard}-{os.getpid()}")).resolve()
+    relocate_mirror(str(ctx_root))
+    if args.apptainer_image:
+        from local_env import resolve_apptainer_bin
+
+        img = Path(args.apptainer_image).resolve()
+        if not img.exists():
+            raise FileNotFoundError(f"Apptainer image not found: {img}")
+        rt = resolve_apptainer_bin(args.apptainer_bin)
+        logger.info("sandbox: apptainer (%s, image=%s)", rt, img)
     if args.budget_tokenizer:
-        logger.info("budget tokenizer: %s", use_budget_tokenizer(args.budget_tokenizer))
+        logger.info(
+            "budget tokenizer: %s",
+            use_budget_tokenizer(
+                args.budget_tokenizer,
+                chat_template=args.budget_chat_template,
+                preserve_thinking=args.preserve_thinking,
+            ),
+        )
 
     questions = json.loads(Path(args.questions).read_text())
     if args.qid_file:
@@ -282,13 +339,15 @@ async def amain(args) -> None:
     if args.limit:
         questions = questions[:args.limit]
 
-    service = BcpToolService(args.search_url)
+    service = (BcpToolService(args.search_url, tokenizer=args.preview_tokenizer)
+               if args.preview_tokenizer else BcpToolService(args.search_url))
     service.serve()
     for i, q in enumerate(questions, 1):
         qid = str(q["id"])
         if (out / "results" / "strict" / f"run_{qid}.json").exists() and not args.force:
             continue
-        rec = await run_question(q, args=args, service=service, work_root=work_root)
+        rec = await run_question(q, args=args, service=service,
+                                 work_root=work_root, ctx_root=ctx_root)
         write_result(rec, out)
         logger.info("[%d/%d] q%s status=%s calls=%d answer=%r", i, len(questions), qid,
                     rec["status"], rec["num_turns"], rec["final_answer"][:80])
@@ -304,8 +363,23 @@ def main() -> None:
     ap.add_argument("--budget-tokenizer", default="",
                     help="HF id or local dir of the served model's tokenizer; "
                          "empty keeps the package default (tiktoken o200k_base)")
+    ap.add_argument("--budget-chat-template", default="",
+                    help="optional .jinja chat template override (match server --chat-template)")
+    ap.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True,
+                    help="keep prior <think> blocks across user nudges via "
+                         "chat_template_kwargs.preserve_thinking (default: enabled; "
+                         "pass --no-preserve-thinking for reasoning-stripping)")
+    ap.add_argument("--preview-tokenizer", default="",
+                    help="HF id or local dir for bcp_search/bcp_get_document preview token caps "
+                         "(default: Qwen/Qwen3-0.6B)")
     ap.add_argument("--work-root", default="", help="per-question working dirs (default <out>/work)")
     ap.add_argument("--ctx-root", default="", help="context mirror dir for this process")
+    ap.add_argument("--apptainer-image", default="",
+                    help="path to a read-only Apptainer/Singularity .sif image; when set, "
+                         "every bash command runs inside `apptainer exec --containall` "
+                         "isolated to the current question dir and shard ctx dir")
+    ap.add_argument("--apptainer-bin", default="",
+                    help="optional path to apptainer/singularity binary (auto-detected if empty)")
     ap.add_argument("--qid-file", default="")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)

@@ -70,8 +70,11 @@ class _Tokenizer:
             self.encode = lambda t: hf.encode(t, add_special_tokens=False)
             self.decode = lambda ids: hf.decode(ids, skip_special_tokens=True)
         except ImportError:
+            from pathlib import Path
             from tokenizers import Tokenizer
-            tok = (Tokenizer.from_file(name_or_path) if name_or_path.endswith(".json")
+            p = Path(name_or_path)
+            tok = (Tokenizer.from_file(str(p / "tokenizer.json")) if p.is_dir()
+                   else Tokenizer.from_file(name_or_path) if name_or_path.endswith(".json")
                    else Tokenizer.from_pretrained(name_or_path))
             self.encode = lambda t: tok.encode(t, add_special_tokens=False).ids
             self.decode = lambda ids: tok.decode(ids, skip_special_tokens=True)

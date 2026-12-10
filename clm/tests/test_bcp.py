@@ -15,9 +15,13 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -157,6 +161,158 @@ class VerdictTests(unittest.TestCase):
         # untagged thinking: the last verdict line counts, not a phrase earlier in the text
         self.assertIs(pv("so it is correct: yes?\nwait\n    *   correct: no\n"), False)
         self.assertIsNone(pv("no verdict here"))
+
+
+class ApptainerSandboxTests(unittest.TestCase):
+    def _import_local_env(self):
+        if "local_env" in sys.modules:
+            return sys.modules["local_env"]
+        if importlib.util.find_spec("harbor") is not None:
+            import local_env
+            return local_env
+        # Minimal stub when running unit tests without Harbor installed.
+        @dataclass
+        class _ExecResult:
+            stdout: str = ""
+            stderr: str = ""
+            return_code: int = 0
+
+        fake_base = mock.MagicMock(ExecResult=_ExecResult)
+        with mock.patch.dict(sys.modules, {
+            "harbor": mock.MagicMock(),
+            "harbor.environments": mock.MagicMock(),
+            "harbor.environments.base": fake_base,
+        }):
+            import local_env
+            return local_env
+
+    def test_command_isolation_and_host_env_stripping(self):
+        local_env = self._import_local_env()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ep_root = root / "work" / "q152"
+            work = ep_root / "work"
+            ctx_root = root / "work" / ".ctx-0-123"
+            tools_bin = root / "acm_bin"
+            tools_bin.mkdir()
+            image = root / "bcp.sif"
+            image.write_bytes(b"fake-sif")
+            fake_rt = root / "apptainer"
+            fake_rt.write_text("#!/bin/sh\nexit 0\n")
+            fake_rt.chmod(0o755)
+
+            cenv = run_bcp_clm.container_bash_env(ep_root, work, "http://127.0.0.1:9999")
+            self.assertEqual(cenv["BCP_TOOL_URL"], "http://127.0.0.1:9999")
+            self.assertNotIn("HOME", cenv)
+            self.assertEqual(cenv["TMPDIR"], str(work))
+            self.assertIn(run_bcp_clm.CONTAINER_DEFAULT_PATH, cenv["PATH"])
+            self.assertNotIn(str(Path(sys.executable).parent), cenv["PATH"].split(":")[0])
+
+            env = local_env.ApptainerBashEnvironment(
+                work,
+                home_dir=ep_root,
+                ctx_root=ctx_root,
+                tools_bin=tools_bin,
+                image=image,
+                env=cenv,
+                runtime=str(fake_rt),
+                default_timeout=30,
+            )
+            argv = env.build_command("echo hi")
+            self.assertEqual(argv[:4], [str(fake_rt), "--silent", "exec", "--containall"])
+            self.assertIn("--home", argv)
+            self.assertEqual(argv[argv.index("--home") + 1], f"{ep_root.resolve()}:{ep_root.resolve()}")
+            binds = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--bind"]
+            self.assertIn(f"{ctx_root.resolve()}:{ctx_root.resolve()}:rw", binds)
+            self.assertIn(f"{tools_bin.resolve()}:{tools_bin.resolve()}:ro", binds)
+            self.assertEqual(argv[argv.index("--pwd") + 1], str(work.resolve()))
+            self.assertEqual(argv[-4:], [str(image.resolve()), "bash", "-c", "echo hi"])
+
+            with mock.patch.dict(os.environ, {
+                "APPTAINER_BIND": "/data:/data",
+                "SINGULARITY_BINDPATH": "/scratch",
+                "APPTAINERENV_SECRET": "leak",
+                "SINGULARITYENV_FOO": "bar",
+                "APPTAINER_HOME": "/home/real",
+                "APPTAINER_TMPDIR": "/node/tmp",
+            }, clear=False):
+                host_env = env._host_env()
+                for leaked in ("APPTAINER_BIND", "SINGULARITY_BINDPATH", "APPTAINERENV_SECRET",
+                               "SINGULARITYENV_FOO", "APPTAINER_HOME"):
+                    self.assertNotIn(leaked, host_env)
+                self.assertEqual(host_env["APPTAINER_TMPDIR"], "/node/tmp")
+
+            with mock.patch.object(
+                subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(cmd=argv, timeout=5, output="partial", stderr="err"),
+            ):
+                res = env._exec_sync("sleep 99", 5)
+                self.assertEqual(res.return_code, 124)
+                self.assertEqual(res.stdout, "partial")
+                self.assertIn("timed out after 5s", res.stderr)
+
+    def test_reset_ctx_root_and_missing_image(self):
+        local_env = self._import_local_env()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx_root = root / ".ctx-0-1"
+            (ctx_root / ".live_ctx").mkdir(parents=True)
+            (ctx_root / ".live_ctx" / "LIVE_CTX_MAIN.txt").write_text("old")
+            (ctx_root / "stray.txt").write_text("leftover")
+
+            run_bcp_clm.reset_ctx_root(ctx_root, wipe_all=False)
+            self.assertFalse((ctx_root / ".live_ctx").exists())
+            self.assertTrue((ctx_root / "stray.txt").exists())
+
+            run_bcp_clm.reset_ctx_root(ctx_root, wipe_all=True)
+            self.assertTrue(ctx_root.is_dir())
+            self.assertFalse((ctx_root / "stray.txt").exists())
+
+            tools_bin = root / "acm_bin"
+            tools_bin.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                local_env.ApptainerBashEnvironment(
+                    root / "w", home_dir=root / "h", ctx_root=ctx_root,
+                    tools_bin=tools_bin, image=root / "missing.sif",
+                )
+
+
+class PreserveThinkingAndTemplateTests(unittest.TestCase):
+    def test_run_bcp_help_lists_all_env_vars(self):
+        script = TOOLS_DIR / "browsecomp_plus" / "run_bcp.sh"
+        res = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True, check=True)
+        for name in ("CHAT_TEMPLATE", "PRESERVE_THINKING", "PREVIEW_TOKENIZER", "APPTAINER_IMAGE", "APPTAINER_BIN"):
+            self.assertIn(name, res.stdout)
+
+    def test_cli_preserve_thinking_default_and_override(self):
+        with mock.patch.object(run_bcp_clm, "amain", new_callable=mock.AsyncMock) as fake_amain:
+            base = [
+                "run_bcp_clm.py", "--endpoint", "http://127.0.0.1:8000/v1",
+                "--model", "openai/m", "--search-url", "http://127.0.0.1:8809",
+                "--questions", "q.json", "--out", "out",
+            ]
+            with mock.patch.object(sys, "argv", base):
+                run_bcp_clm.main()
+            self.assertTrue(fake_amain.call_args[0][0].preserve_thinking)
+
+            with mock.patch.object(sys, "argv", base + ["--no-preserve-thinking"]):
+                run_bcp_clm.main()
+            self.assertFalse(fake_amain.call_args[0][0].preserve_thinking)
+
+    def test_load_chat_template_hf_id_fallback(self):
+        sys.path.insert(0, str(ROOT / "clm"))
+        from clm_harness.utils import tokens as tk
+
+        with tempfile.TemporaryDirectory() as td:
+            tpl_file = Path(td) / "chat_template.jinja"
+            tpl_file.write_text("{{ messages[0].content }}", encoding="utf-8")
+            fake_hub = mock.MagicMock()
+            fake_hub.hf_hub_download.return_value = str(tpl_file)
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
+                compiled, raw = tk._load_chat_template("Qwen/Qwen3.6-27B", hf_tokenizer=None)
+            self.assertIsNotNone(compiled)
+            self.assertEqual(raw, "{{ messages[0].content }}")
+            fake_hub.hf_hub_download.assert_called_once_with("Qwen/Qwen3.6-27B", "chat_template.jinja")
 
 
 if __name__ == "__main__":
