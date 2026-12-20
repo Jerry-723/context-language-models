@@ -277,42 +277,50 @@ class ApptainerSandboxTests(unittest.TestCase):
                 )
 
 
-class PreserveThinkingAndTemplateTests(unittest.TestCase):
-    def test_run_bcp_help_lists_all_env_vars(self):
+class CliOptionsTests(unittest.TestCase):
+    def test_run_bcp_help_lists_opt_in_vars(self):
         script = TOOLS_DIR / "browsecomp_plus" / "run_bcp.sh"
-        res = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True, check=True)
-        for name in ("CHAT_TEMPLATE", "PRESERVE_THINKING", "PREVIEW_TOKENIZER", "APPTAINER_IMAGE", "APPTAINER_BIN"):
+        res = subprocess.run(
+            ["bash", str(script), "--help"], capture_output=True, text=True, check=True
+        )
+        for name in (
+            "EXACT_BUDGET_COUNTING",
+            "CHAT_TEMPLATE",
+            "PRESERVE_THINKING",
+            "PREVIEW_TOKENIZER",
+            "APPTAINER_IMAGE",
+            "APPTAINER_BIN",
+        ):
             self.assertIn(name, res.stdout)
 
-    def test_cli_preserve_thinking_default_and_override(self):
+    def test_cli_defaults_off_and_opt_in_flags(self):
+        base = [
+            "run_bcp_clm.py", "--endpoint", "http://127.0.0.1:8000/v1",
+            "--model", "openai/m", "--search-url", "http://127.0.0.1:8809",
+            "--questions", "q.json", "--out", "out",
+        ]
         with mock.patch.object(run_bcp_clm, "amain", new_callable=mock.AsyncMock) as fake_amain:
-            base = [
-                "run_bcp_clm.py", "--endpoint", "http://127.0.0.1:8000/v1",
-                "--model", "openai/m", "--search-url", "http://127.0.0.1:8809",
-                "--questions", "q.json", "--out", "out",
-            ]
             with mock.patch.object(sys, "argv", base):
                 run_bcp_clm.main()
-            self.assertTrue(fake_amain.call_args[0][0].preserve_thinking)
+            args = fake_amain.call_args[0][0]
+            self.assertFalse(args.exact_budget_counting)
+            self.assertEqual(args.budget_chat_template, "")
+            self.assertFalse(args.preserve_thinking)
 
-            with mock.patch.object(sys, "argv", base + ["--no-preserve-thinking"]):
+            with mock.patch.object(
+                sys,
+                "argv",
+                base + [
+                    "--exact-budget-counting",
+                    "--budget-chat-template", "/tmp/t.jinja",
+                    "--preserve-thinking",
+                ],
+            ):
                 run_bcp_clm.main()
-            self.assertFalse(fake_amain.call_args[0][0].preserve_thinking)
-
-    def test_load_chat_template_hf_id_fallback(self):
-        sys.path.insert(0, str(ROOT / "clm"))
-        from clm_harness.utils import tokens as tk
-
-        with tempfile.TemporaryDirectory() as td:
-            tpl_file = Path(td) / "chat_template.jinja"
-            tpl_file.write_text("{{ messages[0].content }}", encoding="utf-8")
-            fake_hub = mock.MagicMock()
-            fake_hub.hf_hub_download.return_value = str(tpl_file)
-            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
-                compiled, raw = tk._load_chat_template("Qwen/Qwen3.6-27B", hf_tokenizer=None)
-            self.assertIsNotNone(compiled)
-            self.assertEqual(raw, "{{ messages[0].content }}")
-            fake_hub.hf_hub_download.assert_called_once_with("Qwen/Qwen3.6-27B", "chat_template.jinja")
+            args = fake_amain.call_args[0][0]
+            self.assertTrue(args.exact_budget_counting)
+            self.assertEqual(args.budget_chat_template, "/tmp/t.jinja")
+            self.assertTrue(args.preserve_thinking)
 
 
 if __name__ == "__main__":

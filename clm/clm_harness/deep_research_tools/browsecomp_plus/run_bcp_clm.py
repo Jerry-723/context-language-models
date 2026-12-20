@@ -83,7 +83,6 @@ PAPER_AGENT_KWARGS = dict(
     ctx_hint="default",
     task_template="open_problems",
     enable_thinking=True,
-    preserve_thinking=True,
     send_chat_template_kwargs=True,
     emit_ctx_trajectory=False,
 )
@@ -110,21 +109,21 @@ def relocate_mirror(root: str) -> None:
 def use_budget_tokenizer(
     name_or_path: str,
     *,
+    render_chat_template: bool = False,
     chat_template: str = "",
-    preserve_thinking: bool | None = None,
 ) -> str:
-    """Count budget tokens with the served model's tokenizer + chat template."""
+    """Count budget tokens with the served model's tokenizer instead of tiktoken.
+
+    By default this replaces only the token encoder and keeps ``CLM_TOK_RATIO``
+    calibration (matching the released setup). Pass ``render_chat_template=True``
+    (or an explicit ``chat_template`` path) to render the full prompt through
+    the model's Jinja chat template + tool schema for exact counting.
+    """
     from clm_harness.utils import tokens as tk
 
-    keep_thinking = (
-        bool(PAPER_AGENT_KWARGS.get("preserve_thinking", False))
-        if preserve_thinking is None
-        else bool(preserve_thinking)
-    )
     return tk.set_hf_tokenizer(
         name_or_path,
-        enable_thinking=bool(PAPER_AGENT_KWARGS.get("enable_thinking", True)),
-        preserve_thinking=keep_thinking,
+        render_chat_template=render_chat_template,
         chat_template=chat_template or None,
     )
 
@@ -199,6 +198,7 @@ def _read_json(p: Path):
 async def run_question(q: dict, *, args, service, work_root: Path, ctx_root: Path) -> dict:
     from harbor.models.agent.context import AgentContext
 
+    from clm_harness.utils import tokens as tk
     from local_env import ApptainerBashEnvironment, LocalBashEnvironment
 
     qid = str(q["id"])
@@ -225,11 +225,10 @@ async def run_question(q: dict, *, args, service, work_root: Path, ctx_root: Pat
     else:
         env = LocalBashEnvironment(work, env=bash_env(ep_root, work, service.url),
                                    default_timeout=PAPER_AGENT_KWARGS["command_timeout"])
-    preserve_thinking = bool(
-        getattr(args, "preserve_thinking", PAPER_AGENT_KWARGS.get("preserve_thinking", True))
-    )
+    preserve_thinking = bool(getattr(args, "preserve_thinking", False))
+    overrides = {"preserve_thinking": True} if preserve_thinking else {}
     agent = make_agent(logs_dir=logs_dir, model=args.model, endpoint=args.endpoint,
-                       answer_path=answer_path, preserve_thinking=preserve_thinking)
+                       answer_path=answer_path, **overrides)
     ctx = AgentContext()
     error = None
     try:
@@ -286,11 +285,12 @@ async def run_question(q: dict, *, args, service, work_root: Path, ctx_root: Pat
         "error": error,
         "elapsed_sec": round(time.time() - t0, 1),
         "metadata": {"model": args.model, "agent": "clm_harness.clm_agent.harness:ClmAgent",
-                     "agent_kwargs": {**PAPER_AGENT_KWARGS,
-                                      "preserve_thinking": preserve_thinking},
+                     "agent_kwargs": ({**PAPER_AGENT_KWARGS, **overrides}
+                                      if overrides else PAPER_AGENT_KWARGS),
                      "budget_tokenizer": args.budget_tokenizer or "tiktoken",
                      "sandbox": (f"apptainer:{Path(args.apptainer_image).resolve()}"
-                                 if args.apptainer_image else "local")},
+                                 if args.apptainer_image else "local"),
+                     **tk.exact_counting_metadata()},
     }
 
 
@@ -325,8 +325,10 @@ async def amain(args) -> None:
             "budget tokenizer: %s",
             use_budget_tokenizer(
                 args.budget_tokenizer,
+                render_chat_template=bool(
+                    args.exact_budget_counting or args.budget_chat_template
+                ),
                 chat_template=args.budget_chat_template,
-                preserve_thinking=args.preserve_thinking,
             ),
         )
 
@@ -363,12 +365,15 @@ def main() -> None:
     ap.add_argument("--budget-tokenizer", default="",
                     help="HF id or local dir of the served model's tokenizer; "
                          "empty keeps the package default (tiktoken o200k_base)")
+    ap.add_argument("--exact-budget-counting", action="store_true", default=False,
+                    help="render full prompts with the model's Jinja chat template + tool schema "
+                         "for exact local budget counting (off by default)")
     ap.add_argument("--budget-chat-template", default="",
-                    help="optional .jinja chat template override (match server --chat-template)")
-    ap.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True,
-                    help="keep prior <think> blocks across user nudges via "
-                         "chat_template_kwargs.preserve_thinking (default: enabled; "
-                         "pass --no-preserve-thinking for reasoning-stripping)")
+                    help="optional .jinja chat template override for --exact-budget-counting "
+                         "(implies --exact-budget-counting; match server --chat-template)")
+    ap.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=False,
+                    help="send chat_template_kwargs.preserve_thinking=True to keep prior <think> "
+                         "blocks across user nudges (off by default)")
     ap.add_argument("--preview-tokenizer", default="",
                     help="HF id or local dir for bcp_search/bcp_get_document preview token caps "
                          "(default: Qwen/Qwen3-0.6B)")

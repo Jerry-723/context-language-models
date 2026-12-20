@@ -18,8 +18,9 @@
 #   API_BASE        OpenAI-compatible base URL of the served model, ending in /v1 (required)
 #   MODEL           litellm model name [openai/qwen36-27b]
 #   TOKENIZER       tokenizer of the served model, counts the context budget [Qwen/Qwen3.6-27B]
-#   CHAT_TEMPLATE   optional .jinja chat template matching server --chat-template [empty: model default]
-#   PRESERVE_THINKING keep prior <think> across user nudges: 1 or 0 [1]
+#   EXACT_BUDGET_COUNTING  render full prompt via chat_template for exact budget counting: 1 or 0 [0]
+#   CHAT_TEMPLATE   optional .jinja chat template matching server --chat-template [empty]
+#   PRESERVE_THINKING  send chat_template_kwargs.preserve_thinking=True: 1 or 0 [0]
 #   DATA_DIR        directory written by prepare_data.py [./bcp_data]
 #   CORPUS_DIR      override corpus parquet directory [empty: $DATA_DIR/corpus]
 #   INDEX_GLOB      override FAISS index pickle glob [empty: $DATA_DIR/indexes/qwen3-embedding-8b/*.pkl]
@@ -39,14 +40,15 @@
 #   APPTAINER_BIN   path to apptainer/singularity binary [auto-detect]
 set -uo pipefail
 
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then sed -n '8,39p' "$0"; exit 0; fi
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then sed -n '8,45p' "$0"; exit 0; fi
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 : "${API_BASE:?set API_BASE to the model server, e.g. http://127.0.0.1:30000/v1}"
 MODEL=${MODEL:-openai/qwen36-27b}
 TOKENIZER=${TOKENIZER:-Qwen/Qwen3.6-27B}
+EXACT_BUDGET_COUNTING=${EXACT_BUDGET_COUNTING:-0}
 CHAT_TEMPLATE=${CHAT_TEMPLATE:-}
-PRESERVE_THINKING=${PRESERVE_THINKING:-1}
+PRESERVE_THINKING=${PRESERVE_THINKING:-0}
 DATA_DIR=${DATA_DIR:-$PWD/bcp_data}
 CORPUS_DIR=${CORPUS_DIR:-}
 INDEX_GLOB=${INDEX_GLOB:-}
@@ -135,17 +137,23 @@ log "search service $BCP_SEARCH_URL"
 
 # 3. Runners: shards FIRST_SHARD .. FIRST_SHARD+PROCS-1 of NUM_SHARDS.
 QID_ARGS=(); [[ -n "$QID_FILE" ]] && QID_ARGS=(--qid-file "$QID_FILE")
-TPL_ARGS=(); [[ -n "$CHAT_TEMPLATE" ]] && TPL_ARGS=(--budget-chat-template "$CHAT_TEMPLATE")
-PREV_ARGS=(); [[ -n "$PREVIEW_TOKENIZER" ]] && PREV_ARGS=(--preview-tokenizer "$PREVIEW_TOKENIZER")
+EXTRA_ARGS=()
+case "${EXACT_BUDGET_COUNTING,,}" in
+  0|false|no|off|"") ;;
+  1|true|yes|on)     EXTRA_ARGS+=(--exact-budget-counting) ;;
+  *) log "FATAL: EXACT_BUDGET_COUNTING must be 1/0/true/false, got $EXACT_BUDGET_COUNTING"; exit 2 ;;
+esac
+[[ -n "$CHAT_TEMPLATE" ]] && EXTRA_ARGS+=(--budget-chat-template "$CHAT_TEMPLATE")
+[[ -n "$PREVIEW_TOKENIZER" ]] && EXTRA_ARGS+=(--preview-tokenizer "$PREVIEW_TOKENIZER")
 case "${PRESERVE_THINKING,,}" in
-  0|false|no|off) PRESERVE_ARGS=(--no-preserve-thinking) ;;
-  1|true|yes|on)  PRESERVE_ARGS=(--preserve-thinking) ;;
+  0|false|no|off|"") ;;
+  1|true|yes|on)     EXTRA_ARGS+=(--preserve-thinking) ;;
   *) log "FATAL: PRESERVE_THINKING must be 1/0/true/false, got $PRESERVE_THINKING"; exit 2 ;;
 esac
 for (( s = FIRST_SHARD; s < FIRST_SHARD + PROCS; s++ )); do
   OMP_NUM_THREADS=1 "$PYTHON" "$HERE/run_bcp_clm.py" --endpoint "$API_BASE" --model "$MODEL" \
     --search-url "$BCP_SEARCH_URL" --questions "$QUESTIONS" "${QID_ARGS[@]}" --out "$OUT" \
-    --budget-tokenizer "$TOKENIZER" "${TPL_ARGS[@]}" "${PRESERVE_ARGS[@]}" "${PREV_ARGS[@]}" "${SANDBOX_ARGS[@]}" --shard "$s" --num-shards "$NUM_SHARDS" \
+    --budget-tokenizer "$TOKENIZER" "${EXTRA_ARGS[@]}" "${SANDBOX_ARGS[@]}" --shard "$s" --num-shards "$NUM_SHARDS" \
     > "$OUT/logs/runner-shard$s.log" 2>&1 &
   RUNNER_PIDS+=($!)
 done

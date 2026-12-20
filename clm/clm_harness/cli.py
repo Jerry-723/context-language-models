@@ -105,11 +105,33 @@ def rewrite_args(argv: list[str]) -> list[str]:
     return out
 
 
+def _configure_budget_tokenizer() -> None:
+    """Opt-in exact/HF budget tokenizer via environment variables for ``clm-harbor``.
+
+    When ``CLM_BUDGET_TOKENIZER`` is set, configures :mod:`clm_harness.utils.tokens`
+    before Harbor starts any trial. Defaults off when unset.
+    """
+    tok = (os.environ.get("CLM_BUDGET_TOKENIZER") or "").strip()
+    if not tok:
+        return
+    from .utils import tokens as tk
+
+    chat_template = (os.environ.get("CLM_BUDGET_CHAT_TEMPLATE") or "").strip() or None
+    exact_raw = (os.environ.get("CLM_EXACT_BUDGET_COUNTING") or "").strip().lower()
+    render_chat_template = exact_raw in ("1", "true", "yes", "on") or chat_template is not None
+    tk.set_hf_tokenizer(
+        tok,
+        render_chat_template=render_chat_template,
+        chat_template=chat_template,
+    )
+
+
 def main() -> None:
     from harbor.cli.main import app
 
     sys.argv = [sys.argv[0], *rewrite_args(sys.argv[1:])]
     os.environ.setdefault("OPENAI_API_KEY", "EMPTY")
+    _configure_budget_tokenizer()
     app()
 
 
